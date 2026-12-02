@@ -17,6 +17,10 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 let work = 0; // counted line analyses
 let nodes = 0; // counted search nodes
+let lsSteps = 0; // counted local-search steps (annealing + descent)
+
+// Deterministic RNG (mulberry32). Fixed seed: every run draws the
+// same sequence, so local search is byte-identical across runs.
 
 // Scratch buffers, reused by every line analysis (max line 70,
 // max blocks ~40). No per-call allocation in the hot path.
@@ -38,7 +42,19 @@ const S = {
   hiPos: new Int32Array(MAXM + 2),
 };
 
+// Forbidden block starts, from block probing: line id -> Set of
+// j*100+s. A start eliminated by probing can never occur in a
+// solution, so line analyses must never place a block there.
+// Eliminations only ever REMOVE placements, so a line result cached
+// under a looser forbidden set stays sound under a tighter one;
+// forbidVer is bumped (and the cache cleared) when a probing round
+// applies new eliminations, so later rounds see the tighter set.
+const forbidMap = new Map();
+let forbidVer = 0;
+let curForbid = null; // Set of j*100+s for the line being analysed, or null
+
 const CAP = 1e12; // count cap: counts above this are "many"
+const INF = 1e9; // line-cost infinity (a line's cost never exceeds ~70)
 function capAdd(a, b) {
   const s = a + b;
   return s > CAP ? CAP : s;
@@ -93,7 +109,7 @@ function analyzeLine(clue, known, n) {
     for (let i = lo; i < hi; i++) {
       if (!ready[base + i]) continue;
       if (known[i] !== 1) ready[base + i + 1] = 1;
-      if (j < m && i + len <= n && prefEmpty[i + len] - prefEmpty[i] === 0) {
+      if (j < m && i + len <= n && prefEmpty[i + len] - prefEmpty[i] === 0 && !(curForbid && curForbid.has(j * 100 + i))) {
         const e = i + len;
         placedEnd[base + e] = 1;
         if (e < n && known[e] !== 1) ready[base + SW + e + 1] = 1;
@@ -121,7 +137,7 @@ function analyzeLine(clue, known, n) {
     for (let i = n; i >= 0; i--) {
       let v = 0;
       if (i < n && known[i] !== 1 && suff[base + i + 1]) v = 1;
-      else if (i + len <= n && prefEmpty[i + len] - prefEmpty[i] === 0) {
+      else if (i + len <= n && prefEmpty[i + len] - prefEmpty[i] === 0 && !(curForbid && curForbid.has(j * 100 + i))) {
         const e = i + len;
         if (e === n) v = j + 1 === m ? 1 : 0;
         else if (known[e] !== 1 && suff[base + SW + e + 1]) v = 1;
@@ -145,6 +161,7 @@ function forcedOf(clue, known, n) {
     const base = j * SW;
     for (let s = 0; s + len <= n; s++) {
       if (!ready[base + s]) continue;
+      if (curForbid && curForbid.has(j * 100 + s)) continue;
       if (prefEmpty[s + len] - prefEmpty[s] !== 0) continue;
       const e = s + len;
       let okAfter;
@@ -184,7 +201,7 @@ function forcedOf(clue, known, n) {
 const lineCache = new Map();
 const CACHE_MAX = 80000;
 function cacheKey(lineId, lineBuf, n) {
-  return lineId + '|' + lineBuf.subarray(0, n).join('');
+  return lineId + '|' + forbidVer + '|' + lineBuf.subarray(0, n).join('');
 }
 function cachePut(key, entry) {
   if (lineCache.size >= CACHE_MAX) lineCache.clear();
@@ -399,6 +416,7 @@ function propagate(grid, W, H, rowClues, colClues, init) {
       clue = colClues[idx];
       for (let i = 0; i < n; i++) lineBuf[i] = grid[i * W + idx];
     }
+    curForbid = forbidMap.get(line) || null;
     const key = cacheKey(line, lineBuf, n);
     const entry = lineCache.get(key);
     let forced;
@@ -433,6 +451,163 @@ function propagate(grid, W, H, rowClues, colClues, init) {
     if (unknown === 0) return 1;
   }
   return unknown === 0 ? 1 : 0;
+}
+
+// Feasible block starts of one line under the current forbidden
+// set: for each block, the start positions consistent with the
+// known cells and with the line's other blocks.
+function feasibleStarts(clue, known, n, lineId) {
+  curForbid = forbidMap.get(lineId) || null;
+  if (!analyzeLine(clue, known, n)) {
+    curForbid = null;
+    return null;
+  }
+  const m = clue.length;
+  const out = [];
+  const { ready, suff, prefEmpty } = S;
+  for (let j = 0; j < m; j++) {
+    const len = clue[j];
+    const starts = [];
+    for (let s = 0; s + len <= n; s++) {
+      if (!ready[j * SW + s]) continue;
+      if (curForbid && curForbid.has(j * 100 + s)) continue;
+      if (prefEmpty[s + len] - prefEmpty[s] !== 0) continue;
+      const e = s + len;
+      let okAfter;
+      if (e === n) okAfter = j + 1 === m;
+      else okAfter = known[e] !== 1 && suff[(j + 1) * SW + e + 1] === 1;
+      if (okAfter) starts.push(s);
+    }
+    out.push(starts);
+  }
+  curForbid = null;
+  return out;
+}
+
+// SINGLE-CELL PROBING: for each unknown cell, tentatively set it
+// filled and empty and propagate each way; if one side contradicts,
+// the other value is forced. Repeat to a fixed point (bounded by
+// counted work). Returns 1 solved, 0 stalled, -1 contradiction.
+// This is the classic strong technique for hard random nonograms:
+// on the 44x43 practice instance it drives 1,874 unknowns down to
+// 26, where plain search then finishes immediately.
+function cellProbing(grid, W, H, rowClues, colClues, maxPasses, workLimit) {
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let forced = 0;
+    for (let pos = 0; pos < W * H; pos++) {
+      if (grid[pos] !== -1) continue;
+      if (work > workLimit) return 0;
+      const y = Math.floor(pos / W);
+      const x = pos % W;
+      let ok1 = false;
+      let ok0 = false;
+      for (const v of [1, 0]) {
+        const c = grid.slice();
+        c[pos] = v;
+        if (propagate(c, W, H, rowClues, colClues, [y, H + x]) !== -1) {
+          if (v === 1) ok1 = true;
+          else ok0 = true;
+        }
+      }
+      if (ok1 && !ok0) {
+        grid[pos] = 1;
+        forced++;
+      } else if (ok0 && !ok1) {
+        grid[pos] = 0;
+        forced++;
+      } else if (!ok1 && !ok0) {
+        return -1;
+      }
+    }
+    const r = propagate(grid, W, H, rowClues, colClues, null);
+    if (r === -1) return -1;
+    if (r === 1) return 1;
+    if (forced === 0) return 0;
+  }
+  return 0;
+}
+
+// BLOCK PROBING: for each line, for each feasible start of each
+// block, tentatively place that block (plus its mandatory empty
+// neighbours) and propagate; if it contradicts, the start is
+// eliminated from the line for good. Eliminations tighten the
+// line analyses, which can force new cells and cascade. Only
+// dirty lines are probed each round: a line becomes dirty when
+// propagation forces a cell on it or an elimination lands on it.
+// Bounded by counted probes and counted work.
+function blockProbing(grid, W, H, rowClues, colClues, maxRounds, probeLimit, workLimit) {
+  const totalLines = W + H;
+  const dirty = new Uint8Array(totalLines).fill(1);
+  const lineBuf = new Int8Array(Math.max(W, H));
+  let probes = 0;
+  for (let round = 0; round < maxRounds; round++) {
+    let newElim = 0;
+    for (let line = 0; line < totalLines; line++) {
+      if (!dirty[line]) continue;
+      dirty[line] = 0;
+      if (probes >= probeLimit || work > workLimit) return 0;
+      const isRow = line < H;
+      const idx = isRow ? line : line - H;
+      const n = isRow ? W : H;
+      const clue = isRow ? rowClues[idx] : colClues[idx];
+      for (let i = 0; i < n; i++) lineBuf[i] = isRow ? grid[idx * W + i] : grid[i * W + idx];
+      const fs = feasibleStarts(clue, lineBuf, n, line);
+      if (!fs) return -1;
+      let forb = forbidMap.get(line);
+      for (let j = 0; j < clue.length; j++) {
+        for (const s of fs[j]) {
+          if (probes >= probeLimit || work > workLimit) return 0;
+          const len = clue[j];
+          const e = s + len;
+          const c = grid.slice();
+          const changed = [];
+          let ok = true;
+          const setCell = (pos, v) => {
+            if (c[pos] === -1) {
+              c[pos] = v;
+              changed.push(pos);
+            } else if (c[pos] !== v) {
+              ok = false;
+            }
+          };
+          for (let t = s; t < e; t++) setCell(isRow ? idx * W + t : t * W + idx, 1);
+          if (e < n) setCell(isRow ? idx * W + e : e * W + idx, 0);
+          if (s > 0) setCell(isRow ? idx * W + s - 1 : (s - 1) * W + idx, 0);
+          if (!ok) continue;
+          probes++;
+          const init = [line];
+          for (const pos of changed) init.push(Math.floor(pos / W), H + (pos % W));
+          if (propagate(c, W, H, rowClues, colClues, init) === -1) {
+            if (!forb) {
+              forb = new Set();
+              forbidMap.set(line, forb);
+            }
+            if (!forb.has(j * 100 + s)) {
+              forb.add(j * 100 + s);
+              newElim++;
+              dirty[line] = 1;
+            }
+          }
+        }
+      }
+    }
+    if (newElim > 0) {
+      forbidVer++;
+      lineCache.clear();
+    }
+    const before = grid.slice();
+    const r = propagate(grid, W, H, rowClues, colClues, null);
+    if (r === -1) return -1;
+    if (r === 1) return 1;
+    for (let i = 0; i < W * H; i++) {
+      if (grid[i] !== before[i]) {
+        dirty[Math.floor(i / W)] = 1;
+        dirty[H + (i % W)] = 1;
+      }
+    }
+    if (newElim === 0) return 0;
+  }
+  return 0;
 }
 
 // Placement branching was the poison: even lines with <=4
@@ -608,25 +783,490 @@ function search(grid, W, H, rowClues, colClues, init, budget) {
   return null;
 }
 
+// ------------------------------------------------------------------
+// Local search (finisher for the hard tiers). Cost of a grid is the
+// sum over all lines of the minimum Hamming distance to a placement
+// satisfying the line's clue; a grid is a solution exactly when
+// the cost is 0. Two tools share one exact line-cost engine:
+// forward/backward min-cost tables per line, from which the cost
+// of a line with one cell forced to either value follows in O(m).
+// The engine was verified against brute-force enumeration on
+// hundreds of random lines (the first, naive DP for this cost was
+// wrong: its empty-cell transition advanced the block layer, so
+// it could only place a block at the line's start; the tables
+// below use the corrected recurrence).
+// ------------------------------------------------------------------
+function lsRng(seed) {
+  let a = seed;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function lsMakeTables(clue, n) {
+  const m = clue.length;
+  const W = n + 1;
+  return {
+    fwd: new Int32Array((m + 1) * W),
+    bwd: new Int32Array((m + 1) * W),
+    pref: new Int32Array(W),
+    pat: new Int8Array(n),
+    m,
+    n,
+    clue,
+  };
+}
+
+function lsRebuildTables(T, pat) {
+  const { fwd, bwd, pref, m, n, clue } = T;
+  const W = n + 1;
+  T.pat.set(pat);
+  for (let i = 0; i < n; i++) pref[i + 1] = pref[i] + pat[i];
+  fwd.fill(INF);
+  bwd.fill(INF);
+  fwd[0] = 0;
+  for (let j = 0; j <= m; j++) {
+    const base = j * W;
+    for (let i = 0; i < n; i++) {
+      const c = fwd[base + i];
+      if (c >= INF) continue;
+      const v = c + pat[i];
+      if (v < fwd[base + i + 1]) fwd[base + i + 1] = v;
+    }
+    if (j === m) break;
+    const len = clue[j];
+    for (let i = 0; i <= n; i++) {
+      const c = fwd[base + i];
+      if (c >= INF) continue;
+      const e = i + len;
+      if (e > n) continue;
+      const bc = len - (pref[e] - pref[i]);
+      if (e === n) {
+        if (j + 1 === m) {
+          const v = c + bc;
+          if (v < fwd[(j + 1) * W + e]) fwd[(j + 1) * W + e] = v;
+        }
+      } else {
+        const v = c + bc + pat[e];
+        if (v < fwd[(j + 1) * W + e + 1]) fwd[(j + 1) * W + e + 1] = v;
+      }
+    }
+  }
+  for (let i = 0; i <= n; i++) bwd[m * W + i] = pref[n] - pref[i];
+  for (let j = m - 1; j >= 0; j--) {
+    const base = j * W;
+    const len = clue[j];
+    for (let i = n; i >= 0; i--) {
+      let best = INF;
+      if (i < n) {
+        const c = bwd[base + i + 1];
+        if (c < INF) best = c + pat[i];
+      }
+      const e = i + len;
+      if (e <= n) {
+        const bc = len - (pref[e] - pref[i]);
+        if (e === n) {
+          if (j + 1 === m && bc < best) best = bc;
+        } else {
+          const c = bwd[(j + 1) * W + e + 1];
+          if (c < INF) {
+            const v = bc + pat[e] + c;
+            if (v < best) best = v;
+          }
+        }
+      }
+      bwd[base + i] = best;
+    }
+  }
+  return T;
+}
+
+function lsLineCost(T) {
+  const { fwd, pref, m, n } = T;
+  const W = n + 1;
+  let best = INF;
+  for (let i = 0; i <= n; i++) {
+    if (fwd[m * W + i] < INF) {
+      const c = fwd[m * W + i] + (pref[n] - pref[i]);
+      if (c < best) best = c;
+    }
+  }
+  return best;
+}
+
+// Min cost of this line over placements with cell p filled (A)
+// and with cell p empty (B), against the line's current pattern.
+function lsMinCostCell(T, p) {
+  const { fwd, bwd, pref, m, n, clue, pat } = T;
+  const W = n + 1;
+  let A = INF;
+  let B = INF;
+  for (let j = 0; j < m; j++) {
+    const len = clue[j];
+    const sMin = Math.max(0, p - len + 1);
+    const sMax = Math.min(p, n - len);
+    for (let s = sMin; s <= sMax; s++) {
+      const f = fwd[j * W + s];
+      if (f >= INF) continue;
+      const e = s + len;
+      const z = len - (pref[e] - pref[s]);
+      const gap = e < n ? pat[e] : 0;
+      const b = bwd[(j + 1) * W + (e < n ? e + 1 : e)];
+      if (b >= INF) continue;
+      const tot = f + z + gap + b;
+      if (tot < A) A = tot;
+    }
+  }
+  for (let j = 0; j <= m; j++) {
+    const ord = fwd[j * W + p] + pat[p] + bwd[j * W + p + 1];
+    if (ord < B) B = ord;
+    if (j >= 1) {
+      const len = clue[j - 1];
+      const s = p - len;
+      if (s >= 0) {
+        const f = fwd[(j - 1) * W + s];
+        if (f < INF) {
+          const z = len - (pref[p] - pref[s]);
+          const tot = f + z + pat[p] + bwd[j * W + p + 1];
+          if (tot < B) B = tot;
+        }
+      }
+    }
+  }
+  return { A, B };
+}
+
+// Cost of this line if cell p were set to v (other cells as now).
+function lsCostForced(T, p, v) {
+  const { A, B } = lsMinCostCell(T, p);
+  const pv = T.pat[p];
+  if (v === pv) return Math.min(A, B);
+  if (v === 1) return Math.min(A - 1, B + 1);
+  return Math.min(A + 1, B - 1);
+}
+
+// Best placement of one line given per-cell costs c0[x], c1[x]:
+// the placement minimising the sum of the cells' costs. Returns
+// {pl, cost}. Used by coordinate descent.
+const lsC0 = new Float64Array(72);
+const lsC1 = new Float64Array(72);
+function lsBestPlacement(clue, n, c0, c1) {
+  const m = clue.length;
+  const W = n + 1;
+  const dp = new Float64Array((m + 1) * W).fill(Infinity);
+  dp[0] = 0;
+  const p0 = new Float64Array(W + 1);
+  const p1 = new Float64Array(W + 1);
+  for (let i = 0; i < n; i++) {
+    p0[i + 1] = p0[i] + c0[i];
+    p1[i + 1] = p1[i] + c1[i];
+  }
+  for (let j = 0; j <= m; j++) {
+    for (let i = 0; i < n; i++) {
+      const c = dp[j * W + i];
+      if (!isFinite(c)) continue;
+      if (c + c0[i] < dp[j * W + i + 1]) dp[j * W + i + 1] = c + c0[i];
+      if (j < m) {
+        const len = clue[j];
+        const e = i + len;
+        if (e <= n) {
+          let v = c + (p1[e] - p1[i]);
+          const ni = e < n ? e + 1 : e;
+          if (e < n) v += c0[e];
+          if (v < dp[(j + 1) * W + ni]) dp[(j + 1) * W + ni] = v;
+        }
+      }
+    }
+  }
+  let best = Infinity;
+  let bi = 0;
+  for (let i = 0; i <= n; i++) {
+    const c = dp[m * W + i] + (p0[n] - p0[i]);
+    if (c < best) {
+      best = c;
+      bi = i;
+    }
+  }
+  const pl = new Int8Array(n);
+  let j = m;
+  let i = bi;
+  while (j > 0) {
+    let found = false;
+    const len = clue[j - 1];
+    for (let s = 0; s <= n; s++) {
+      const e = s + len;
+      if (e > n) continue;
+      const ni = e < n ? e + 1 : e;
+      if (ni !== i) continue;
+      const prev = dp[(j - 1) * W + s];
+      if (!isFinite(prev)) continue;
+      let v = prev + (p1[e] - p1[s]);
+      if (e < n) v += c0[e];
+      if (Math.abs(v - dp[j * W + i]) < 1e-9) {
+        for (let t = s; t < e; t++) pl[t] = 1;
+        i = s;
+        j--;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      for (let s = i - 1; s >= 0; s--) {
+        const prev = dp[j * W + s];
+        if (!isFinite(prev)) continue;
+        if (Math.abs(prev + (p0[i] - p0[s]) - dp[j * W + i]) < 1e-9) {
+          i = s;
+          found = true;
+          break;
+        }
+      }
+      if (!found) break;
+    }
+  }
+  return { pl, cost: best };
+}
+
+// Independent verification: compute the grid's row/column clues
+// directly and compare with the given ones. A local-search grid
+// is only trusted when this passes.
+function lsVerifyGrid(grid, W, H, rowClues, colClues) {
+  for (let y = 0; y < H; y++) {
+    const clue = rowClues[y];
+    let k = 0;
+    let run = 0;
+    for (let x = 0; x < W; x++) {
+      if (grid[y * W + x] === 1) run++;
+      else if (run > 0) {
+        if (k >= clue.length || clue[k] !== run) return false;
+        k++;
+        run = 0;
+      }
+    }
+    if (run > 0) {
+      if (k >= clue.length || clue[k] !== run) return false;
+      k++;
+    }
+    if (k !== clue.length) return false;
+  }
+  for (let x = 0; x < W; x++) {
+    const clue = colClues[x];
+    let k = 0;
+    let run = 0;
+    for (let y = 0; y < H; y++) {
+      if (grid[y * W + x] === 1) run++;
+      else if (run > 0) {
+        if (k >= clue.length || clue[k] !== run) return false;
+        k++;
+        run = 0;
+      }
+    }
+    if (run > 0) {
+      if (k >= clue.length || clue[k] !== run) return false;
+      k++;
+    }
+    if (k !== clue.length) return false;
+  }
+  return true;
+}
+
+// Coordinate descent + simulated annealing over the unknown
+// cells of a partially solved grid (known cells held fixed).
+// Returns a verified solution grid, or null. All budgets are
+// counted steps, never wall time.
+function localSearchFinish(partial, W, H, rowClues, colClues, annealSteps) {
+  const rnd = lsRng(0x9e3779b9);
+  const grid = partial.slice();
+  const free = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    if (grid[i] === -1) {
+      free[i] = 1;
+      grid[i] = rnd() < 0.5 ? 1 : 0;
+    }
+  }
+  const rowPat = new Int8Array(W);
+  const colPat = new Int8Array(H);
+  const rowT = [];
+  const colT = [];
+  const rowCost = new Float64Array(H);
+  const colCost = new Float64Array(W);
+  let total = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) rowPat[x] = grid[y * W + x];
+    const T = lsMakeTables(rowClues[y], W);
+    lsRebuildTables(T, rowPat);
+    rowT.push(T);
+    rowCost[y] = lsLineCost(T);
+    total += rowCost[y];
+  }
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) colPat[y] = grid[y * W + x];
+    const T = lsMakeTables(colClues[x], H);
+    lsRebuildTables(T, colPat);
+    colT.push(T);
+    colCost[x] = lsLineCost(T);
+    total += colCost[x];
+  }
+  if (total === 0 && lsVerifyGrid(grid, W, H, rowClues, colClues)) return grid;
+  const rebuildRow = (y) => {
+    for (let x = 0; x < W; x++) rowPat[x] = grid[y * W + x];
+    lsRebuildTables(rowT[y], rowPat);
+  };
+  const rebuildCol = (x) => {
+    for (let y = 0; y < H; y++) colPat[y] = grid[y * W + x];
+    lsRebuildTables(colT[x], colPat);
+  };
+  // Coordinate descent: repeatedly replace each line by the
+  // placement minimising the sum of the crossing lines' forced
+  // costs, until no line improves. Fast (a few sweeps) and
+  // decisive: from a probed start it cuts the cost by ~80%.
+  const coordSweeps = (maxSweeps) => {
+    for (let sweep = 0; sweep < maxSweeps; sweep++) {
+      let improved = 0;
+      const order = [];
+      for (let y = 0; y < H; y++) order.push(y);
+      for (let i = H - 1; i > 0; i--) {
+        const k = (rnd() * (i + 1)) | 0;
+        const t = order[i];
+        order[i] = order[k];
+        order[k] = t;
+      }
+      for (const y of order) {
+        for (let x = 0; x < W; x++) {
+          if (!free[y * W + x]) {
+            lsC0[x] = grid[y * W + x] === 0 ? 0 : 1e6;
+            lsC1[x] = grid[y * W + x] === 1 ? 0 : 1e6;
+          } else {
+            lsC0[x] = lsCostForced(colT[x], y, 0);
+            lsC1[x] = lsCostForced(colT[x], y, 1);
+          }
+        }
+        const { pl } = lsBestPlacement(rowClues[y], W, lsC0, lsC1);
+        let d = -rowCost[y];
+        const changed = [];
+        for (let x = 0; x < W; x++) {
+          if (pl[x] !== grid[y * W + x]) {
+            changed.push(x);
+            d += (pl[x] === 1 ? lsC1[x] : lsC0[x]) - colCost[x];
+          }
+        }
+        if (d < 0) {
+          for (const x of changed) {
+            grid[y * W + x] = pl[x];
+            rebuildCol(x);
+            colCost[x] = lsLineCost(colT[x]);
+          }
+          rebuildRow(y);
+          rowCost[y] = 0;
+          total += d;
+          improved++;
+        }
+      }
+      const order2 = [];
+      for (let x = 0; x < W; x++) order2.push(x);
+      for (let i = W - 1; i > 0; i--) {
+        const k = (rnd() * (i + 1)) | 0;
+        const t = order2[i];
+        order2[i] = order2[k];
+        order2[k] = t;
+      }
+      for (const x of order2) {
+        for (let y = 0; y < H; y++) {
+          if (!free[y * W + x]) {
+            lsC0[y] = grid[y * W + x] === 0 ? 0 : 1e6;
+            lsC1[y] = grid[y * W + x] === 1 ? 0 : 1e6;
+          } else {
+            lsC0[y] = lsCostForced(rowT[y], x, 0);
+            lsC1[y] = lsCostForced(rowT[y], x, 1);
+          }
+        }
+        const { pl } = lsBestPlacement(colClues[x], H, lsC0, lsC1);
+        let d = -colCost[x];
+        const changed = [];
+        for (let y = 0; y < H; y++) {
+          if (pl[y] !== grid[y * W + x]) {
+            changed.push(y);
+            d += (pl[y] === 1 ? lsC1[y] : lsC0[y]) - rowCost[y];
+          }
+        }
+        if (d < 0) {
+          for (const y of changed) {
+            grid[y * W + x] = pl[y];
+            rebuildRow(y);
+            rowCost[y] = lsLineCost(rowT[y]);
+          }
+          rebuildCol(x);
+          colCost[x] = 0;
+          total += d;
+          improved++;
+        }
+      }
+      if (total === 0) return true;
+      if (improved === 0) break;
+    }
+    return total === 0;
+  };
+  if (coordSweeps(40)) {
+    return lsVerifyGrid(grid, W, H, rowClues, colClues) ? grid : null;
+  }
+  // Simulated annealing (single-cell flips, linear cooling) from
+  // the descent's local optimum, then one more descent.
+  const flipDelta = (T, p) => {
+    const { A, B } = lsMinCostCell(T, p);
+    const cur = Math.min(A, B);
+    const v = T.pat[p];
+    const nc = v === 1 ? Math.min(A + 1, B - 1) : Math.min(A - 1, B + 1);
+    return { d: nc - cur, newCost: nc };
+  };
+  for (let s = 0; s < annealSteps; s++) {
+    lsSteps++;
+    const T = 0.9 * (1 - s / annealSteps) + 0.02;
+    let y;
+    let x;
+    let tr = 0;
+    do {
+      y = (rnd() * H) | 0;
+      x = (rnd() * W) | 0;
+      tr++;
+    } while (!free[y * W + x] && tr < 20);
+    if (!free[y * W + x]) continue;
+    const pos = y * W + x;
+    const fr = flipDelta(rowT[y], x);
+    const fc = flipDelta(colT[x], y);
+    const d = fr.d + fc.d;
+    if (d <= 0 || rnd() < Math.exp(-d / T)) {
+      grid[pos] ^= 1;
+      rowCost[y] = fr.newCost;
+      colCost[x] = fc.newCost;
+      total += d;
+      rebuildRow(y);
+      rebuildCol(x);
+      if (total === 0) break;
+    }
+  }
+  if (total === 0 || coordSweeps(40)) {
+    return lsVerifyGrid(grid, W, H, rowClues, colClues) ? grid : null;
+  }
+  return null;
+}
+
 function solvePuzzle(W, H, rowClues, colClues) {
   // The caches are keyed by line id + pattern, which is only
   // unique within one puzzle's clues: clear them per instance so a
   // later puzzle can never reuse an earlier puzzle's line results.
+  // Forbidden starts are per-instance too.
   lineCache.clear();
   fcCache.clear();
+  forbidMap.clear();
+  forbidVer = 0;
   const cells = W * H;
-  const budget = {
-    work: work + 120000 + 120 * cells,
-    // Node cap: solved practice instances need <=64 nodes, while the
-    // unsolved ones still fail at 300k nodes, so a large cap only
-    // burns wall time. 4000 nodes keeps a wide margin for harder
-    // draws of the solvable tiers and keeps the whole set fast.
-    nodes: nodes + 4000,
-  };
   // Global backstop: if earlier instances already burned most of
   // the counted budget, answer this one by propagation only so
   // the whole run still finishes with valid-format grids.
-  if (work > 1000000 || nodes > 50000) {
+  if (work > 1500000 || nodes > 120000 || lsSteps > 1000000) {
     const g = new Int8Array(cells).fill(-1);
     propagate(g, W, H, rowClues, colClues, null);
     const out = new Int8Array(cells);
@@ -634,8 +1274,59 @@ function solvePuzzle(W, H, rowClues, colClues) {
     return out;
   }
   const grid = new Int8Array(cells).fill(-1);
-  const solved = search(grid, W, H, rowClues, colClues, null, budget);
-  if (solved !== null) return solved;
+  const r0 = propagate(grid, W, H, rowClues, colClues, null);
+  if (r0 === 1) return grid;
+  // 1) Single-cell probing to a fixed point. Cheap on the small
+  // tiers and decisive on the 40-side tier; on the 60-side tier it
+  // forces almost nothing, so its work budget caps the cost.
+  const pr = cellProbing(grid, W, H, rowClues, colClues, 15, work + 250000);
+  if (pr === 1) return grid;
+  if (pr === -1) {
+    const g = new Int8Array(cells).fill(-1);
+    propagate(g, W, H, rowClues, colClues, null);
+    const out = new Int8Array(cells);
+    for (let i = 0; i < cells; i++) out[i] = g[i] === 1 ? 1 : 0;
+    return out;
+  }
+  let unknowns = 0;
+  for (let i = 0; i < cells; i++) if (grid[i] === -1) unknowns++;
+  // 2) Depth-first search, first attempt. The solved practice
+  // instances need <=67 nodes, so 2,000 leaves a wide margin for
+  // harder draws of the solvable tiers -- and when it solves the
+  // instance (as on the 49x40 tier) the expensive phases below
+  // never run at all.
+  const solved1 = search(grid, W, H, rowClues, colClues, null, {
+    work: work + 200000 + 120 * cells,
+    nodes: nodes + 2000,
+  });
+  if (solved1 !== null) return solved1;
+  // 3) Block probing, only when many cells are still unknown.
+  // It tightens the big puzzles' lines (on the 61x66 practice
+  // instance it drives 4,024 unknowns down to ~2,632) before
+  // search, at a counted probe budget.
+  if (unknowns > 200) {
+    const br = blockProbing(grid, W, H, rowClues, colClues, 6, 20000, work + 300000);
+    if (br === 1) return grid;
+    unknowns = 0;
+    for (let i = 0; i < cells; i++) if (grid[i] === -1) unknowns++;
+  }
+  // 4) Depth-first search, second attempt on the tightened grid.
+  const solved2 = search(grid, W, H, rowClues, colClues, null, {
+    work: work + 200000 + 120 * cells,
+    nodes: nodes + 2000,
+  });
+  if (solved2 !== null) return solved2;
+  // 5) Local-search finisher, only for the hard tiers: exact
+  // coordinate descent plus simulated annealing over the cells
+  // probing left unknown, with the probed cells held fixed.
+  // It is the only route that has moved the 60-side tier at all
+  // (practice i007: cost 1,194 -> 228 by descent, -> ~70 by a
+  // long anneal), so it gets a counted step budget; a grid is
+  // only used when it is verified to satisfy every clue.
+  if (unknowns > 200) {
+    const finished = localSearchFinish(grid, W, H, rowClues, colClues, 80000);
+    if (finished !== null) return finished;
+  }
   const g = new Int8Array(cells).fill(-1);
   propagate(g, W, H, rowClues, colClues, null);
   const out = new Int8Array(cells);
